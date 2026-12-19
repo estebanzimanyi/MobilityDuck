@@ -52,7 +52,6 @@
 #include "raster/raquet.hpp"
 #include "raster/raster.hpp"
 #include "raster/raster_boundary.hpp"
-#include "h3/th3index.hpp"
 #include "cbuffer/tcbuffer.hpp"
 #include "json/tjsonb.hpp"
 #include "npoint/tnpoint.hpp"
@@ -326,9 +325,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// The boundary to DuckDB's raster extension (duckdb-raster): a raster from
 	// a tile, the datacube and the metadata of a raster, the statistics.
 	RasterBoundary::Register(loader);
-
-	// H3 cell index types (h3index/th3index). Type registration + casts are the
-	// hand layer; the H3 function surface is generated (no RegisterScalarFunctions).
 
 	// The temporal rigid geometry, after the pose type its base value is.
 	// The pose chain, after the pose type its links are.
