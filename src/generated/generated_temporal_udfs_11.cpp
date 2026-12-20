@@ -2536,6 +2536,24 @@ static void Gen_tpose_to_tgeogpoint(DataChunk &args, ExpressionState &, Vector &
         });
 }
 
+static void Gen_tpose_to_tgeompoint_s0(DataChunk &args, ExpressionState &, Vector &result) {
+    EnsureMeosThreadInitialized();
+    const idx_t rows = args.size();
+    for (idx_t c = 0; c < 1; c++) args.data[c].Flatten(rows);
+    auto in0 = FlatVector::GetData<string_t>(args.data[0]);
+    auto out = FlatVector::GetData<string_t>(result);
+    auto &outv = FlatVector::Validity(result);
+    for (idx_t i = 0; i < rows; i++) {
+        if (!FlatVector::Validity(args.data[0]).RowIsValid(i)) { outv.SetInvalid(i); continue; }
+        Temporal *p0 = BlobToTemporal(in0[i]);
+        Temporal *r = (Temporal *) tpose_to_tgeompoint(p0);
+        free(p0);
+        if (!r) { outv.SetInvalid(i); continue; }
+        out[i] = TemporalToBlob(result, r);
+    }
+    if (rows == 1) result.SetVectorType(VectorType::CONSTANT_VECTOR);
+}
+
 
 // ===== @ingroup meos_posechain_comp_ever =====
 static void Gen_always_eq_tposechain_posechain(DataChunk &args, ExpressionState &, Vector &result) {
@@ -4114,6 +4132,7 @@ void RegisterGenerated_meos_pose_conversion(ExtensionLoader &loader) {
     RegisterMeosFunction(loader, ScalarFunction("tpose", {PoseTypes::tpose(), PoseTypes::tpose()}, PoseTypes::tpose(), Gen_tpose_make));
     RegisterMeosFunction(loader, ScalarFunction("tgeompoint", {PoseTypes::tpose()}, TgeompointType::tgeompoint(), Gen_tpose_to_tgeompoint));
     RegisterMeosFunction(loader, ScalarFunction("tgeogpoint", {PoseTypes::tpose()}, TgeogpointType::tgeogpoint(), Gen_tpose_to_tgeogpoint));
+    RegisterMeosFunction(loader, ScalarFunction("centroid", {PoseTypes::tpose()}, TgeompointType::tgeompoint(), Gen_tpose_to_tgeompoint_s0));
 }
 
 void RegisterGenerated_meos_posechain_comp_ever(ExtensionLoader &loader) {

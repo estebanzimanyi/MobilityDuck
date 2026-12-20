@@ -5107,7 +5107,8 @@ def catalog_casts():
 
 def catalog_casts_text():
     """RegisterGeneratedCasts: each cast of #catalog_casts through #RegisterCatalogCast, which
-    runs the scalar function the generated surface registers under the cast's SQL function"""
+    runs the scalar function the generated surface registers under the cast's SQL function and
+    fails the load of the extension where none is registered"""
     lines = "".join('    RegisterCatalogCast(loader, %s, %s, "%s");  // %s -> %s\n' % c
                     for c in catalog_casts())
     return ("void RegisterGeneratedOutputCasts(ExtensionLoader &loader);\n\n"
@@ -8241,6 +8242,12 @@ def sig_call_ret(f, s, outs, cexpr=None):
                 return None
             return (acc, "string_t", ["Temporal *r = (Temporal *) CALL;"],
                     ["if (!r) { %s }" % null, "out[i] = TemporalToBlob(result, r);"], {})
+        if rb == "GSERIALIZED" and sqlr == "geometry":
+            # a geometry, written as the DuckDB geometry of its WKB, as #emit_body_unary writes
+            # one (geometry(npoint))
+            return ("MobilityDuckGeometryType()", "string_t", ["GSERIALIZED *r = CALL;"],
+                    ["if (!r) { %s }" % null, "out[i] = GSerializedToGeometry(r, state, result);",
+                     "free(r);"], {})
         if rb in PTR_RET and rb not in TEMPORAL_PTR_RET:
             acc = BASE_LOGICAL.get(sqlr) or SQL_BASE_TO_DUCK.get(sqlr) or SET_SIG_ACC.get(sqlr)
             if not acc or (rb in BASEVAL_PTR_RET and PTR_RET[rb][0] != acc):
@@ -8285,12 +8292,24 @@ def sig_claims(s, f):
                     SIG_CLAIMS[((t.get("sqlName") or g["sqlfn"]).lower(), tuple(t["args"]))] += 1
     return SIG_CLAIMS[((s.get("sqlName") or f["sqlfn"]).lower(), tuple(s["args"]))]
 
+def cast_function(f):
+    """Whether a cast of the catalog's sqlCasts runs MEOS function `f`: the function form
+    `target(source)` of the cast is its SQL surface, which DuckDB answers in every group, as
+    #RegisterCatalogCast runs the scalar function registered under it."""
+    if not CAST_FUNCTIONS:
+        CAST_FUNCTIONS.update(c["function"] for c in CATALOG.get("sqlCasts") or [] if "function" in c)
+    return f["name"] in CAST_FUNCTIONS
+
+CAST_FUNCTIONS = set()
+
 def shape_sig_call(f):
     """[(signature, [argument marshallings], parameter literals, NULL binds, result)] for a public
-    function of a retired group, one entry per declared signature the catalog places on its C
-    parameters (see the section comment) and no other public function declares; None if none.
-    #gen_cpp asks it last, of the functions with no body yet, after #shape_static_retired."""
-    if not retired(f) or f.get("api") != "public" or not f.get("sqlfn"):
+    function of a retired group or a function a cast runs (#cast_function), one entry per declared
+    signature the catalog places on its C parameters (see the section comment) and no other public
+    function declares; None if none. #gen_cpp asks it last, after #shape_static_retired, of the
+    functions with no body yet and of the cast functions whose declared signatures no shape
+    registered."""
+    if not (retired(f) or cast_function(f)) or f.get("api") != "public" or not f.get("sqlfn"):
         return None
     if type_support_name(f["sqlfn"]) or unregistered_family_ref(f["name"]):
         return None
@@ -8367,16 +8386,18 @@ def shape_sig_call(f):
         # that states one, read before it, as the geo shapes take the SRID of the temporal value
         # (#shape_geo_temporal): clip(rast, geom) reads geom in the SRID of rast. One whose type
         # states a CRS is read in its SRID (crs<k>, #emit_sig_call), which MEOS tests against
-        # that value's.
+        # that value's. A call reading no such value reads the geometry in the SRID its type
+        # states, else none, as #emit_nary_scalars reads a geometry first (cbuffer(geometry)).
         srcs = [k for k, (nm, a) in enumerate(zip(order, args))
                 if a["kind"] == "ptr" and base(byname[nm]["canonical"]) in SIG_SRID_OF]
         for k, a in enumerate(args):
             if a["kind"] != "geo":
                 continue
-            if len(srcs) != 1 or srcs[0] > k:
+            if len(srcs) > 1 or (srcs and srcs[0] > k):
                 args = None
                 break
-            src = SIG_SRID_OF[base(byname[order[srcs[0]]]["canonical"])] % srcs[0]
+            src = (SIG_SRID_OF[base(byname[order[srcs[0]]]["canonical"])] % srcs[0]
+                   if srcs else "0")
             src = "crs%d ? crs%d : %s" % (k, k, src)
             args[k] = dict(a, pre=[x.replace("SRID", src) for x in a["pre"]])
         if args is None:
@@ -10193,17 +10214,22 @@ def gen_cpp(fns, out_path, aliases=None):
 
     # The functions of a retired group no shape above emits, called per declared signature as the
     # catalog places its arguments (#shape_sig_call). A signature whose name and DuckDB arguments
-    # another registration already takes registers nothing, as DuckDB refuses a second one.
+    # another registration already takes registers nothing, as DuckDB refuses a second one. A
+    # function a cast runs (#cast_function) registers here each declared signature the shapes
+    # above leave out (tcbuffer(tgeompoint) beside tcbuffer(tgeometry), which a body scoped by
+    # the name tgeometry_to_tcbuffer registers alone), its bodies Gen_<fn>_s<k> beside theirs.
     _made = {m for acc in (bodies, set_bodies, span_bodies, temporal_box_bodies)
              for _g, _line in acc.items
              for m in re.findall(r'\bstatic void Gen_([A-Za-z0-9_]+)\(', _line)}
     _regd = {(m.group(1).lower(), m.group(2))
              for acc in (generic_regs, specific_regs, set_generic_regs, set_specific_regs,
-                         span_generic_regs, span_specific_regs, temporal_box_regs)
+                         span_generic_regs, span_specific_regs, spanset_generic_regs, box_regs,
+                         temporal_box_regs)
              for _g, _line in acc.items
              for m in [re.search(r'ScalarFunction\("([^"]+)", \{([^}]*)\}', _line)] if m}
     for f in fns:
-        if f["name"] in _made:
+        made = f["name"] in _made
+        if made and not cast_function(f):
             continue
         plans = shape_sig_call(f)
         if not plans:
@@ -10220,7 +10246,7 @@ def gen_cpp(fns, out_path, aliases=None):
                          if (reg_name(nm, f).lower(), slots) not in _regd]
                 if not names:
                     continue
-                sfx = "" if nbody == 0 else "_v%d" % nbody
+                sfx = "_s%d" % nbody if made else "" if nbody == 0 else "_v%d" % nbody
                 nbody += 1
                 bodies.append(emit_sig_call(f, plan, sfx, nargs, omitted))
                 for nm in names:

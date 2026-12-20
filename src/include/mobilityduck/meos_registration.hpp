@@ -261,28 +261,28 @@ inline void RegisterScalarCast(ExtensionLoader &loader, const LogicalType &sourc
 /**
  * Register the cast from source to target that MobilityDB declares through the SQL function
  * of the given name: the scalar overload of that name registered over the source type and
- * answering the target type. A cast whose function the surface does not register is not
- * registered either; answers whether it was.
+ * answering the target type. A cast whose function the surface does not register fails the load
+ * of the extension, so no cast of the catalog is left out unseen.
  */
-inline bool RegisterCatalogCast(ExtensionLoader &loader, const LogicalType &source, const LogicalType &target,
+inline void RegisterCatalogCast(ExtensionLoader &loader, const LogicalType &source, const LogicalType &target,
                                 const string &name) {
 	auto &db = loader.GetDatabaseInstance();
 	auto transaction = CatalogTransaction::GetSystemTransaction(db);
 	auto &schema = Catalog::GetSystemCatalog(db).GetSchema(transaction, DEFAULT_SCHEMA);
 	auto entry = schema.GetEntry(transaction, CatalogType::SCALAR_FUNCTION_ENTRY, name);
-	if (!entry) {
-		return false;
-	}
-	auto &set = entry->Cast<ScalarFunctionCatalogEntry>().functions;
-	for (idx_t i = 0; i < set.Size(); i++) {
-		auto function = set.GetFunctionByOffset(i);
-		if (function.arguments.size() == 1 && function.arguments[0] == source && function.return_type == target &&
-		    function.HasFunctionCallback()) {
-			RegisterScalarCast(loader, source, target, function.GetFunctionCallback());
-			return true;
+	if (entry) {
+		auto &set = entry->Cast<ScalarFunctionCatalogEntry>().functions;
+		for (idx_t i = 0; i < set.Size(); i++) {
+			auto function = set.GetFunctionByOffset(i);
+			if (function.arguments.size() == 1 && function.arguments[0] == source &&
+			    function.return_type == target && function.HasFunctionCallback()) {
+				RegisterScalarCast(loader, source, target, function.GetFunctionCallback());
+				return;
+			}
 		}
 	}
-	return false;
+	throw InternalException("The cast from %s to %s runs %s(%s), which no registration answers with %s",
+	                        source.ToString(), target.ToString(), name, source.ToString(), target.ToString());
 }
 
 } // namespace duckdb
